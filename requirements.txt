@@ -1,3 +1,7 @@
 UnityPy>=1.20.0
-# 可选：若 MonoBehaviour 缺少内嵌 TypeTree 且需直接从游戏 Assembly / DummyDll 生成 TypeTree，取消下面注释
+cryptography
+Pillow
+# 若更习惯 pycryptodome 也可代替 cryptography（二选一即可）
+# pycryptodome
+# 可选：若非 WZJS 的普通 MonoBehaviour 缺少 TypeTree 且需从 Assembly 生成，取消下面注释
 # TypeTreeGeneratorAPI

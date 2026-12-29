@@ -31,22 +31,34 @@ import zlib
 from collections import Counter, defaultdict
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+try:
+    import bundle_io
+except ImportError as exc:
+    print(
+        "[ERROR] 未找到同目录下的共享模块 bundle_io.py，请将仓库中的 bundle_io.py 与 probe_bundle.py 放在同一目录！\n"
+        f"详细错误: {exc}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 # ========================== 配置区（直接修改或通过命令行参数覆盖） ==========================
 TARGET_PATH = r"./bundles"  # 目标 .bundle 文件路径 或 包含 .bundle 的目录路径
 TARGET_EXTENSIONS: Optional[Tuple[str, ...]] = (".bundle",)  # 目录扫描后缀；设为 None 表示扫全部文件
 RECURSIVE = True  # 目录模式下是否递归扫描子目录
-MAX_FILES: Optional[int] = 5  # 最多深度探测的文件数（防大量文件刷屏）；设为 None 表示全量扫描
+MAX_FILES: Optional[int] = 5  # 最多深度探测的文件数（防大量文件刷屏）；设为 None 或 --max-files 0 表示全量扫描
 MAX_SAMPLES_PER_TYPE = 5  # 每种重点类型展示的示例对象数
 MAX_CONTAINER_SAMPLES = 30  # 每个 bundle 展示的 container 路径示例数
+MAX_WZJS_SAMPLES_PER_BUNDLE = 12  # 每个 bundle 展开解码的 .wzjson 示例上限
+MAX_SPRITESHEET_SAMPLES_PER_BUNDLE = 6  # 每个 bundle 解析的 SpriteSheet 示例上限
 MAX_LIST_SAMPLES = 2  # 数组字段完整展开的元素条数（其余元素仍会扫描键名并集）
-MAX_DICT_KEYS = 80  # 单个字典最多展开的键数（超出时做摘要聚合）
+MAX_DICT_KEYS = 40  # 单个字典最多展开的键数（超出时做摘要聚合，方便查看 WZ 节点树）
 MAX_DEPTH = 8  # 嵌套结构最大展开深度
 MAX_STR_LEN = 160  # 示例字符串截断长度
 REPORT_OUTPUT_PATH: Optional[str] = "probe_report.json"  # 完整报告保存路径；设为 None 不落盘
 
-# --- 可选：仅在首次探测发现「加密」或「MonoBehaviour 缺少 TypeTree」时按需配置 ---
+# --- 可选：仅在需要 Unity CN 解密或非 WZJS MonoBehaviour 补全 TypeTree 时按需配置 ---
 UNITY_CN_KEY: Optional[str] = None  # Unity CN 官方加密密钥（如有）
 FALLBACK_UNITY_VERSION: Optional[str] = None  # 无法识别 Unity 版本时的回退版本，如 "2022.3.20f1"
 DISABLE_TYPETREE_BOOST = False  # 若 UnityPy C 加速层闪退，可设为 True 改用纯 Python 解析
@@ -57,6 +69,7 @@ TYPETREE_JSON_PATH: Optional[str] = None  # 外部 typetree.json 路径（TypeTr
 
 BASE_MONOBEHAVIOUR_KEYS = {"m_GameObject", "m_Enabled", "m_Script", "m_Name"}
 MINIMAP_HINTS = ("mini", "map", "thumb", "radar", "canvas", "world", "overview")
+PRIORITY_PATH_HINTS = ("map", "string", "minimap", "mob", "npc", "field", "world", "local", "region", "town")
 PRINTABLE_ASCII_RE = re.compile(rb"[\x20-\x7e]{4,}")
 
 
@@ -77,7 +90,7 @@ def import_unitypy():
     except ImportError as exc:
         print(
             "[ERROR] 未安装 UnityPy，请先执行：\n"
-            "    pip install UnityPy\n"
+            "    py -m pip install UnityPy cryptography Pillow\n"
             f"详细错误: {exc}",
             file=sys.stderr,
         )
@@ -983,13 +996,58 @@ def diagnose_raw_file_header(file_path: Path) -> Dict[str, Any]:
     return diag
 
 
-def build_container_maps(env: Any) -> Tuple[Dict[Tuple[int, int], List[str]], List[Dict[str, Any]]]:
-    """构建 (id(assets_file), path_id) -> [container_path, ...] 映射与容器路径示例。"""
-    by_obj_key: Dict[Tuple[int, int], List[str]] = defaultdict(list)
-    samples: List[Dict[str, Any]] = []
+def _norm_container_parts(cpath: str) -> List[str]:
+    clean = str(cpath).replace("\\", "/").strip("/")
+    parts = [p for p in clean.split("/") if p]
+    if parts and parts[0].lower() == "assets":
+        parts = parts[1:]
+    return parts
 
-    container = getattr(env, "container", None) or {}
-    for idx, (cpath, item) in enumerate(container.items()):
+
+def _folder_prefix(cpath: str, depth: int = 2) -> str:
+    parts = _norm_container_parts(cpath)
+    dirs = parts[:-1] if len(parts) > 1 else parts
+    return "/".join(dirs[:depth]).lower() if dirs else "<root>"
+
+
+def _path_priority_score(text: str) -> Tuple[int, str]:
+    low = text.lower()
+    if "minimap" in low:
+        return (0, low)
+    if "string" in low or "local" in low:
+        return (1, low)
+    if "map" in low or "field" in low or "world" in low:
+        return (2, low)
+    if "mob" in low or "npc" in low:
+        return (3, low)
+    if any(h in low for h in PRIORITY_PATH_HINTS):
+        return (4, low)
+    return (5, low)
+
+
+def build_container_maps(
+    env: Any,
+) -> Tuple[
+    Dict[Tuple[int, int], List[str]],
+    List[Dict[str, Any]],
+    Dict[str, int],
+    Dict[str, int],
+    Dict[str, int],
+    List[Tuple[str, Any, Any, Optional[int], str]],
+]:
+    """
+    构建容器路径索引与目录前缀/后缀统计。
+    返回: (by_obj_key, samples, ext_counts, prefix2_counts, prefix3_counts, entries)
+    """
+    by_obj_key: Dict[Tuple[int, int], List[str]] = defaultdict(list)
+    ext_counts: Counter = Counter()
+    prefix2_counts: Counter = Counter()
+    prefix3_counts: Counter = Counter()
+    entries: List[Tuple[str, Any, Any, Optional[int], str]] = []
+
+    container = bundle_io.get_container_dict(env)
+    for cpath_raw, item in container.items():
+        cpath = str(cpath_raw)
         reader = item
         if hasattr(item, "deref"):
             try:
@@ -1004,10 +1062,249 @@ def build_container_maps(env: Any) -> Tuple[Dict[Tuple[int, int], List[str]], Li
             getattr(item, "type", None), "name", "Unknown"
         )
         if af is not None and pid is not None:
-            by_obj_key[(id(af), int(pid))].append(str(cpath))
-        if idx < MAX_CONTAINER_SAMPLES:
-            samples.append({"path": str(cpath), "type": str(tname), "path_id": pid})
-    return by_obj_key, samples
+            by_obj_key[(id(af), int(pid))].append(cpath)
+
+        suf = Path(cpath).suffix.lower() or "<无后缀>"
+        ext_counts[suf] += 1
+        prefix2_counts[_folder_prefix(cpath, 2)] += 1
+        prefix3_counts[_folder_prefix(cpath, 3)] += 1
+        entries.append((cpath, reader, af, int(pid) if pid is not None else None, str(tname)))
+
+    # 优先挑选代表性且覆盖不同前缀的 container 路径示例
+    samples: List[Dict[str, Any]] = []
+    seen_prefix_samples: Counter = Counter()
+    prioritized = sorted(entries, key=lambda e: _path_priority_score(e[0]))
+    for cpath, _, _, pid, tname in prioritized:
+        p3 = _folder_prefix(cpath, 3)
+        if seen_prefix_samples[p3] < 3:
+            seen_prefix_samples[p3] += 1
+            samples.append({"path": cpath, "type": tname, "path_id": pid})
+            if len(samples) >= MAX_CONTAINER_SAMPLES:
+                break
+
+    return (
+        by_obj_key,
+        samples,
+        dict(ext_counts.most_common(30)),
+        dict(prefix2_counts.most_common(50)),
+        dict(prefix3_counts.most_common(80)),
+        entries,
+    )
+
+
+def probe_wzjs_assets(
+    container_entries: List[Tuple[str, Any, Any, Optional[int], str]],
+    mb_objs: List[Any],
+    container_map: Dict[Tuple[int, int], List[str]],
+) -> Tuple[Dict[str, Any], Set[Tuple[int, int]]]:
+    """
+    探测 `.wzjson` / `WZJS` v5/v6 二进制节点树资源：
+    - 按目录前缀分组统计；
+    - 优先采样 map / string / minimap / mob / npc 等路径；
+    - 对 map 目录优先挑选较大（内容更完整）与典型样本，避免只抽到空地图；
+    - 解码后输出带键名并集摘要的真实结构。
+    """
+    wzjs_entries: List[Tuple[str, Any, Any, Optional[int]]] = []
+    handled_keys: Set[Tuple[int, int]] = set()
+    by_prefix: Dict[str, List[Tuple[str, Any, Any, Optional[int]]]] = defaultdict(list)
+
+    for cpath, reader, af, pid, _ in container_entries:
+        if cpath.lower().endswith(".wzjson"):
+            wzjs_entries.append((cpath, reader, af, pid))
+            if af is not None and pid is not None:
+                handled_keys.add((id(af), pid))
+            by_prefix[_folder_prefix(cpath, 3)].append((cpath, reader, af, pid))
+
+    # 兜底：若 container 中没有 .wzjson，快速抽检前 20 个 MonoBehaviour 看看是否裸含 WZJS 魔数
+    if not wzjs_entries and mb_objs:
+        for obj in mb_objs[:20]:
+            try:
+                raw = safe_get_raw_data(obj)
+                end = bundle_io.mono_header_end(raw)
+                payload = raw[end:] if end else raw
+                if bundle_io.is_wzjs_payload(payload) or bundle_io.is_wzjs_payload(raw):
+                    af = getattr(obj, "assets_file", None)
+                    pid = getattr(obj, "path_id", None)
+                    cpaths = container_map.get((id(af), pid)) if (af is not None and pid is not None) else None
+                    cpath = cpaths[0] if cpaths else f"<MonoBehaviour #{pid}>"
+                    wzjs_entries.append((cpath, obj, af, pid))
+                    if af is not None and pid is not None:
+                        handled_keys.add((id(af), pid))
+                    by_prefix[_folder_prefix(cpath, 3)].append((cpath, obj, af, pid))
+            except Exception:
+                continue
+
+    if not wzjs_entries:
+        return (
+            {
+                "total_count": 0,
+                "prefix_counts": {},
+                "string_or_local_paths": [],
+                "samples": [],
+            },
+            handled_keys,
+        )
+
+    prefix_counts = {k: len(v) for k, v in sorted(by_prefix.items(), key=lambda kv: (-len(kv[1]), kv[0]))}
+
+    # 专门列出 string / local 相关路径清单（便于定位地图名/怪物名/NPC名总表）
+    string_paths: List[str] = []
+    for cpath, _, _, _ in wzjs_entries:
+        low = cpath.lower()
+        if any(k in low for k in ("string", "local", "mapname", "mobname", "npcname")):
+            string_paths.append(cpath)
+            if len(string_paths) >= 60:
+                break
+
+    # 选择高价值多样化样本
+    sorted_prefixes = sorted(by_prefix.keys(), key=lambda p: _path_priority_score(p))
+    selected: List[Tuple[str, Any, Any, Optional[int]]] = []
+    selected_paths: Set[str] = set()
+
+    for pref in sorted_prefixes:
+        if len(selected) >= MAX_WZJS_SAMPLES_PER_BUNDLE:
+            break
+        group = by_prefix[pref]
+        low_pref = pref.lower()
+
+        if "string" in low_pref or "local" in low_pref:
+            # 字符串目录：优先挑文件名含 map / mob / npc 的总表
+            prio_group = sorted(
+                group,
+                key=lambda item: (
+                    0 if any(k in item[0].lower() for k in ("map", "mob", "npc")) else 1,
+                    item[0].lower(),
+                ),
+            )
+            quota = min(4, MAX_WZJS_SAMPLES_PER_BUNDLE - len(selected))
+            for item in prio_group[:quota]:
+                if item[0] not in selected_paths:
+                    selected.append(item)
+                    selected_paths.add(item[0])
+        elif "map" in low_pref or "field" in low_pref:
+            # 地图目录：扫描前 40 个候选的原始字节大小，挑 1 个常规 + 1~2 个较大的完整地图
+            sized: List[Tuple[int, Tuple[str, Any, Any, Optional[int]]]] = []
+            for item in group[:40]:
+                sz = int(getattr(item[1], "byte_size", 0) or 0)
+                if sz <= 0:
+                    try:
+                        sz = len(safe_get_raw_data(item[1]))
+                    except Exception:
+                        sz = 0
+                sized.append((sz, item))
+            sized.sort(key=lambda pair: pair[0], reverse=True)
+            picks = [pair[1] for pair in sized[:2]]
+            if len(sized) >= 4:
+                picks.append(sized[len(sized) // 2][1])
+            quota = min(3, MAX_WZJS_SAMPLES_PER_BUNDLE - len(selected))
+            for item in picks[:quota]:
+                if item[0] not in selected_paths:
+                    selected.append(item)
+                    selected_paths.add(item[0])
+        else:
+            quota = min(1, MAX_WZJS_SAMPLES_PER_BUNDLE - len(selected))
+            for item in group[:quota]:
+                if item[0] not in selected_paths:
+                    selected.append(item)
+                    selected_paths.add(item[0])
+
+    samples: List[Dict[str, Any]] = []
+    for cpath, reader, _, pid in selected:
+        entry: Dict[str, Any] = {
+            "container_path": cpath,
+            "path_id": pid,
+        }
+        try:
+            raw = safe_get_raw_data(reader)
+            entry["raw_size"] = len(raw)
+            decoded, ver = bundle_io.decode_wzjs_from_raw(raw)
+            if decoded is None:
+                entry["status"] = "NOT_WZJS"
+                entry["raw_head_hex"] = raw[:48].hex()
+            else:
+                entry["status"] = "DECODED_OK"
+                entry["wzjs_version"] = ver
+                if isinstance(decoded, dict):
+                    entry["top_level_keys"] = list(decoded.keys())[:60]
+                entry["structure"] = summarize_structure(decoded)
+        except Exception as exc:
+            entry["status"] = "DECODE_ERROR"
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+        samples.append(entry)
+
+    return (
+        {
+            "total_count": len(wzjs_entries),
+            "prefix_counts": prefix_counts,
+            "string_or_local_paths": string_paths,
+            "samples": samples,
+        },
+        handled_keys,
+    )
+
+
+def probe_spritesheets(
+    container_entries: List[Tuple[str, Any, Any, Optional[int], str]],
+) -> Tuple[Dict[str, Any], Set[Tuple[int, int]]]:
+    """探测 Unity Classic SpriteSheet `.wzspritesheet` / `.asset` 条目及疑似小地图子图。"""
+    sheet_entries: List[Tuple[str, Any, Any, Optional[int]]] = []
+    handled_keys: Set[Tuple[int, int]] = set()
+    page_png_paths: List[str] = []
+
+    for cpath, reader, af, pid, tname in container_entries:
+        low = cpath.lower()
+        if low.endswith(".png") and re.search(r"_\d+\.png$", low):
+            if len(page_png_paths) < 30:
+                page_png_paths.append(cpath)
+        if tname == "MonoBehaviour" and (
+            "/spritesheet/" in low or low.endswith(".wzspritesheet") or low.endswith(".asset")
+        ):
+            sheet_entries.append((cpath, reader, af, pid))
+            if af is not None and pid is not None:
+                handled_keys.add((id(af), pid))
+
+    if not sheet_entries:
+        return (
+            {
+                "total_count": 0,
+                "sample_page_pngs": page_png_paths[:10],
+                "samples": [],
+            },
+            handled_keys,
+        )
+
+    prioritized = sorted(sheet_entries, key=lambda item: _path_priority_score(item[0]))
+    samples: List[Dict[str, Any]] = []
+    for cpath, reader, _, pid in prioritized[:MAX_SPRITESHEET_SAMPLES_PER_BUNDLE]:
+        info: Dict[str, Any] = {"container_path": cpath, "path_id": pid}
+        try:
+            raw = safe_get_raw_data(reader)
+            rects = bundle_io.parse_unity_spritesheet_asset(raw)
+            info["raw_size"] = len(raw)
+            info["entry_count"] = len(rects)
+            items = list(rects.items())
+            info["sample_entries"] = {k: list(v) for k, v in items[:10]}
+            mm_hits = {
+                k: list(v)
+                for k, v in items
+                if any(h in k.lower() for h in ("minimap", "canvas", "map"))
+            }
+            if mm_hits:
+                info["minimap_or_map_hits_count"] = len(mm_hits)
+                info["minimap_or_map_hits_sample"] = dict(list(mm_hits.items())[:15])
+        except Exception as exc:
+            info["error"] = f"{type(exc).__name__}: {exc}"
+        samples.append(info)
+
+    return (
+        {
+            "total_count": len(sheet_entries),
+            "sample_paths": [x[0] for x in prioritized[:30]],
+            "sample_page_pngs": page_png_paths[:15],
+            "samples": samples,
+        },
+        handled_keys,
+    )
 
 
 def probe_single_bundle(
@@ -1015,329 +1312,364 @@ def probe_single_bundle(
     file_path: Path,
     typetree_db: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """探测单个 .bundle 文件并返回结构化结果。"""
+    """探测单个 .bundle 文件并返回结构化结果（自动支持 AddressableShield 与惰性读取）。"""
     file_size = file_path.stat().st_size
     result: Dict[str, Any] = {
         "file": str(file_path),
         "file_size": file_size,
         "status": "OK",
+        "is_shield_envelope": False,
     }
 
+    env: Any = None
     try:
-        with file_path.open("rb") as f:
-            env = UnityPy.load(f)
-            all_objects = list(env.objects)
-            env_files_summary = {
-                str(k): type(v).__name__ for k, v in (getattr(env, "files", None) or {}).items()
-            }
+        env = bundle_io.open_bundle_lazy(UnityPy, file_path, include_resources=False)
+        result["is_shield_envelope"] = bool(getattr(env, "_is_shield", False))
+        all_objects = list(env.objects)
+        env_files_summary = {
+            str(k): type(v).__name__ for k, v in (getattr(env, "files", None) or {}).items()
+        }
 
-            # 如果标准加载结果为空（0 对象），UnityPy 往往是把未识别/带偏移/加密文件静默当成了 ResourceFile
+        # 如果标准加载结果为空（0 对象），自动检查文件头并试探偏移/单字节 XOR
+        if not all_objects:
+            diag = diagnose_raw_file_header(file_path)
+            result["header_diagnosis"] = diag
+            result["env_files"] = env_files_summary
+
+            offset = diag.get("unityfs_offset")
+            if isinstance(offset, int) and offset > 0:
+                try:
+                    sliced = file_path.read_bytes()[offset:]
+                    env2 = UnityPy.load(BytesIO(sliced))
+                    objs2 = list(env2.objects)
+                    if objs2:
+                        bundle_io.close_bundle_env(env)
+                        env = env2
+                        all_objects = objs2
+                        result["detected_header_offset"] = offset
+                except Exception as exc:
+                    result["offset_retry_error"] = f"{type(exc).__name__}: {exc}"
+
+            xor_key = diag.get("suspected_single_byte_xor")
+            if not all_objects and isinstance(xor_key, int) and file_size <= 64 * 1024 * 1024:
+                try:
+                    raw_all = file_path.read_bytes()
+                    xored = bytes(b ^ xor_key for b in raw_all)
+                    env2 = UnityPy.load(BytesIO(xored))
+                    objs2 = list(env2.objects)
+                    if objs2:
+                        bundle_io.close_bundle_env(env)
+                        env = env2
+                        all_objects = objs2
+                        result["detected_single_byte_xor"] = f"0x{xor_key:02x}"
+                except Exception as exc:
+                    result["xor_retry_error"] = f"{type(exc).__name__}: {exc}"
+
             if not all_objects:
-                diag = diagnose_raw_file_header(file_path)
-                result["header_diagnosis"] = diag
-                result["env_files"] = env_files_summary
+                result["status"] = "EMPTY_OR_UNRECOGNIZED"
+                result["total_objects"] = 0
+                return result
 
-                # 尝试 1：若在文件头偏移处发现明文 UnityFS 签名，自动跳过前缀做探测
-                offset = diag.get("unityfs_offset")
-                if isinstance(offset, int) and offset > 0:
-                    try:
-                        sliced = file_path.read_bytes()[offset:]
-                        env2 = UnityPy.load(BytesIO(sliced))
-                        objs2 = list(env2.objects)
-                        if objs2:
-                            env = env2
-                            all_objects = objs2
-                            result["detected_header_offset"] = offset
-                    except Exception as exc:
-                        result["offset_retry_error"] = f"{type(exc).__name__}: {exc}"
+        # 收集内部 SerializedFile 元信息（Unity 版本、外部依赖、enable_type_tree）
+        sf_map: Dict[int, Any] = {}
+        for obj in all_objects:
+            af = getattr(obj, "assets_file", None)
+            if af is not None and id(af) not in sf_map:
+                sf_map[id(af)] = af
 
-                # 尝试 2：若前 8 字节命中固定单字节 XOR，内存试探解密（仅针对 <= 64MB 文件）
-                xor_key = diag.get("suspected_single_byte_xor")
-                if not all_objects and isinstance(xor_key, int) and file_size <= 64 * 1024 * 1024:
-                    try:
-                        raw_all = file_path.read_bytes()
-                        xored = bytes(b ^ xor_key for b in raw_all)
-                        env2 = UnityPy.load(BytesIO(xored))
-                        objs2 = list(env2.objects)
-                        if objs2:
-                            env = env2
-                            all_objects = objs2
-                            result["detected_single_byte_xor"] = f"0x{xor_key:02x}"
-                    except Exception as exc:
-                        result["xor_retry_error"] = f"{type(exc).__name__}: {exc}"
+        unity_versions: List[str] = []
+        serialized_files_info: List[Dict[str, Any]] = []
+        for sf in sf_map.values():
+            u_ver = getattr(sf, "unity_version", None) or ""
+            if u_ver and u_ver not in unity_versions:
+                unity_versions.append(u_ver)
+            header = getattr(sf, "header", None)
+            enable_tt = getattr(sf, "enable_type_tree", None)
+            if enable_tt is None and header is not None:
+                enable_tt = getattr(header, "enable_type_tree", None)
+            serialized_files_info.append(
+                {
+                    "name": getattr(sf, "name", ""),
+                    "unity_version": u_ver,
+                    "enable_type_tree": enable_tt,
+                    "externals": get_serialized_file_externals(sf),
+                }
+            )
 
-                if not all_objects:
-                    result["status"] = "EMPTY_OR_UNRECOGNIZED"
-                    result["total_objects"] = 0
-                    return result
+        result["unity_versions"] = unity_versions
+        result["serialized_files"] = serialized_files_info
 
-            # 收集内部 SerializedFile 元信息（Unity 版本、外部依赖、enable_type_tree）
-            sf_map: Dict[int, Any] = {}
-            for obj in all_objects:
-                af = getattr(obj, "assets_file", None)
-                if af is not None and id(af) not in sf_map:
-                    sf_map[id(af)] = af
+        # 若用户配置了 GAME_ROOT_DIR / MANAGED_DLL_DIR，则挂载 TypeTreeGenerator
+        has_gen, gen_err = attach_typetree_generator(
+            UnityPy,
+            env,
+            unity_versions[0] if unity_versions else None,
+            GAME_ROOT_DIR,
+            MANAGED_DLL_DIR,
+        )
+        if gen_err:
+            result["typetree_generator_warning"] = gen_err
 
-            unity_versions: List[str] = []
-            serialized_files_info: List[Dict[str, Any]] = []
-            for sf in sf_map.values():
-                u_ver = getattr(sf, "unity_version", None) or ""
-                if u_ver and u_ver not in unity_versions:
-                    unity_versions.append(u_ver)
-                header = getattr(sf, "header", None)
-                enable_tt = getattr(sf, "enable_type_tree", None)
-                if enable_tt is None and header is not None:
-                    enable_tt = getattr(header, "enable_type_tree", None)
-                serialized_files_info.append(
+        # 构建 Container 路径映射、扩展名统计与目录前缀汇总
+        (
+            container_map,
+            container_samples,
+            ext_counts,
+            prefix2_counts,
+            prefix3_counts,
+            container_entries,
+        ) = build_container_maps(env)
+        result["container_count"] = len(container_entries)
+        result["container_ext_counts"] = ext_counts
+        result["container_prefix2_counts"] = prefix2_counts
+        result["container_prefix3_counts"] = prefix3_counts
+        result["container_samples"] = container_samples
+
+        type_counts: Counter = Counter()
+        by_type: Dict[str, List[Any]] = defaultdict(list)
+        obj_index: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        eager_peek = len(all_objects) <= 2000
+
+        for obj in all_objects:
+            tname = getattr(getattr(obj, "type", None), "name", str(getattr(obj, "type", "Unknown")))
+            type_counts[tname] += 1
+            by_type[tname].append(obj)
+            af = getattr(obj, "assets_file", None)
+            pid = getattr(obj, "path_id", 0)
+            if af is not None:
+                cpaths = container_map.get((id(af), pid))
+                fallback_name = Path(cpaths[0]).name if cpaths else None
+                obj_index[(id(af), pid)] = {
+                    "type": tname,
+                    "name": safe_peek_name(obj) if eager_peek else fallback_name,
+                }
+
+        result["total_objects"] = len(all_objects)
+        result["type_counts"] = dict(type_counts.most_common())
+
+        # 0. WZJS (.wzjson) 与 SpriteSheet 优先探测
+        mb_objs = by_type.get("MonoBehaviour", [])
+        wzjs_report, wzjs_keys = probe_wzjs_assets(container_entries, mb_objs, container_map)
+        sheet_report, sheet_keys = probe_spritesheets(container_entries)
+        result["wzjs_assets"] = wzjs_report
+        result["spritesheets"] = sheet_report
+        specialized_mb_keys = wzjs_keys | sheet_keys
+
+        # 1. MonoScript 列表
+        monoscripts: List[Dict[str, Any]] = []
+        for obj in by_type.get("MonoScript", [])[:100]:
+            try:
+                sd = safe_parse_dict(obj)
+                monoscripts.append(
                     {
-                        "name": getattr(sf, "name", ""),
-                        "unity_version": u_ver,
-                        "enable_type_tree": enable_tt,
-                        "externals": get_serialized_file_externals(sf),
+                        "path_id": getattr(obj, "path_id", None),
+                        "m_Name": sd.get("m_Name", ""),
+                        "m_AssemblyName": sd.get("m_AssemblyName", ""),
+                        "m_Namespace": sd.get("m_Namespace", ""),
+                        "m_ClassName": sd.get("m_ClassName", ""),
                     }
                 )
+            except Exception as exc:
+                monoscripts.append(
+                    {"path_id": getattr(obj, "path_id", None), "error": f"{type(exc).__name__}: {exc}"}
+                )
+        if monoscripts:
+            result["monoscripts"] = monoscripts
 
-            result["unity_versions"] = unity_versions
-            result["serialized_files"] = serialized_files_info
+        # 2. 其余普通 MonoBehaviour 探测（排除已由 WZJS / SpriteSheet 解析的条目）
+        other_mb_objs = [
+            obj
+            for obj in mb_objs
+            if (id(getattr(obj, "assets_file", None)), getattr(obj, "path_id", 0)) not in specialized_mb_keys
+        ]
+        mb_status_counts: Counter = Counter()
+        mb_script_counts: Counter = Counter()
+        mb_missing_scripts: Counter = Counter()
+        mb_samples: List[Dict[str, Any]] = []
+        mb_samples_per_sig: Counter = Counter()
+        sig_missing_tt: Set[str] = set()
+        mb_errors: List[str] = []
 
-            # 若用户配置了 GAME_ROOT_DIR / MANAGED_DLL_DIR，则挂载 TypeTreeGenerator
-            has_gen, gen_err = attach_typetree_generator(
-                UnityPy,
-                env,
-                unity_versions[0] if unity_versions else None,
-                GAME_ROOT_DIR,
-                MANAGED_DLL_DIR,
-            )
-            if gen_err:
-                result["typetree_generator_warning"] = gen_err
+        if wzjs_keys:
+            mb_status_counts["HANDLED_AS_WZJS"] = len(wzjs_keys)
+        if sheet_keys:
+            mb_status_counts["HANDLED_AS_SPRITESHEET"] = len(sheet_keys)
 
-            # 构建对象索引 & Container 路径映射
-            container_map, container_samples = build_container_maps(env)
-            result["container_count"] = len(getattr(env, "container", None) or {})
-            result["container_samples"] = container_samples
+        max_samples_per_sig = max(1, min(2, MAX_SAMPLES_PER_TYPE))
+        max_total_mb_samples = max(MAX_SAMPLES_PER_TYPE, 12)
+        mb_scan_limit = 300
 
-            type_counts: Counter = Counter()
-            by_type: Dict[str, List[Any]] = defaultdict(list)
-            obj_index: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        for idx, obj in enumerate(other_mb_objs):
+            af = getattr(obj, "assets_file", None)
+            cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
+            cpath = cpaths[0] if cpaths else None
 
-            for obj in all_objects:
-                tname = getattr(getattr(obj, "type", None), "name", str(getattr(obj, "type", "Unknown")))
-                type_counts[tname] += 1
-                by_type[tname].append(obj)
-                af = getattr(obj, "assets_file", None)
-                pid = getattr(obj, "path_id", 0)
-                if af is not None:
-                    obj_index[(id(af), pid)] = {
-                        "type": tname,
-                        "name": safe_peek_name(obj),
-                    }
+            if idx >= mb_scan_limit:
+                emb, _ = has_embedded_typetree(obj)
+                mb_status_counts["HAS_TYPETREE_UNSCANNED" if (emb or has_gen) else "NO_TYPETREE_UNSCANNED"] += 1
+                continue
 
-            result["total_objects"] = len(all_objects)
-            result["type_counts"] = dict(type_counts.most_common())
-
-            # 1. MonoScript 列表（若有，能直接看清所有 C# 脚本类名与程序集）
-            monoscripts: List[Dict[str, Any]] = []
-            for obj in by_type.get("MonoScript", []):
+            try:
+                sig = "UnknownScript"
                 try:
-                    sd = safe_parse_dict(obj)
-                    monoscripts.append(
-                        {
-                            "path_id": getattr(obj, "path_id", None),
-                            "m_Name": sd.get("m_Name", ""),
-                            "m_AssemblyName": sd.get("m_AssemblyName", ""),
-                            "m_Namespace": sd.get("m_Namespace", ""),
-                            "m_ClassName": sd.get("m_ClassName", ""),
-                        }
-                    )
-                except Exception as exc:
-                    monoscripts.append({"path_id": getattr(obj, "path_id", None), "error": f"{type(exc).__name__}: {exc}"})
-            if monoscripts:
-                result["monoscripts"] = monoscripts
+                    base_inst = safe_parse_object(obj, check_read=False)
+                    sp = getattr(base_inst, "m_Script", None)
+                    if sp is not None:
+                        s_fid, s_pid = get_pptr_ids(sp)
+                        s_reader = deref_pptr(sp, af)
+                        if s_reader is not None:
+                            sd = safe_parse_dict(s_reader)
+                            s_asm = str(sd.get("m_AssemblyName", "") or "")
+                            s_ns = str(sd.get("m_Namespace", "") or "")
+                            s_cls = str(sd.get("m_ClassName", "") or "")
+                            if s_cls:
+                                sig = f"{s_asm}::{s_ns}.{s_cls}" if s_ns else f"{s_asm}::{s_cls}"
+                        if sig == "UnknownScript":
+                            sig = describe_pptr_ref(s_fid, s_pid, af, obj_index) or f"Script({s_fid},{s_pid})"
+                except Exception:
+                    sig = f"Name:{safe_peek_name(obj) or 'Unknown'}"
 
-            # 2. MonoBehaviour 探测（按脚本类/字段签名分组采样，避免被大量重复组件如 Tile 挤掉地图核心脚本）
-            mb_objs = by_type.get("MonoBehaviour", [])
-            mb_status_counts: Counter = Counter()
-            mb_script_counts: Counter = Counter()
-            mb_missing_scripts: Counter = Counter()
-            mb_samples: List[Dict[str, Any]] = []
-            mb_samples_per_sig: Counter = Counter()
-            sig_missing_tt: set = set()
-            mb_errors: List[str] = []
+                mb_script_counts[sig] += 1
+                need_expand = (
+                    len(mb_samples) < max_total_mb_samples
+                    and mb_samples_per_sig[sig] < max_samples_per_sig
+                )
 
-            max_samples_per_sig = max(1, min(2, MAX_SAMPLES_PER_TYPE))
-            max_total_mb_samples = max(MAX_SAMPLES_PER_TYPE, 20)
-            mb_scan_limit = 500  # 最多深度识别前 500 个 MonoBehaviour 的脚本归属，防止超大 bundle 过慢
-
-            for idx, obj in enumerate(mb_objs):
-                af = getattr(obj, "assets_file", None)
-                cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
-                cpath = cpaths[0] if cpaths else None
-
-                if idx >= mb_scan_limit:
+                if need_expand:
+                    mb_info = inspect_monobehaviour(obj, cpath, obj_index, typetree_db, has_gen)
+                    mb_status_counts[mb_info["status"]] += 1
+                    mb_samples_per_sig[sig] += 1
+                    if mb_info["status"] == "NO_TYPETREE_RAW_ONLY":
+                        sig_missing_tt.add(sig)
+                        mb_missing_scripts[sig] += 1
+                    mb_samples.append(mb_info)
+                else:
                     emb, _ = has_embedded_typetree(obj)
-                    mb_status_counts["HAS_TYPETREE_UNSCANNED" if (emb or has_gen) else "NO_TYPETREE_UNSCANNED"] += 1
-                    continue
-
-                try:
-                    # 轻量读取脚本签名，决定是否需要展开完整结构
-                    sig = "UnknownScript"
-                    try:
-                        base_inst = safe_parse_object(obj, check_read=False)
-                        sp = getattr(base_inst, "m_Script", None)
-                        if sp is not None:
-                            s_fid, s_pid = get_pptr_ids(sp)
-                            s_reader = deref_pptr(sp, af)
-                            if s_reader is not None:
-                                sd = safe_parse_dict(s_reader)
-                                s_asm = str(sd.get("m_AssemblyName", "") or "")
-                                s_ns = str(sd.get("m_Namespace", "") or "")
-                                s_cls = str(sd.get("m_ClassName", "") or "")
-                                if s_cls:
-                                    sig = f"{s_asm}::{s_ns}.{s_cls}" if s_ns else f"{s_asm}::{s_cls}"
-                            if sig == "UnknownScript":
-                                sig = describe_pptr_ref(s_fid, s_pid, af, obj_index) or f"Script({s_fid},{s_pid})"
-                    except Exception:
-                        sig = f"Name:{safe_peek_name(obj) or 'Unknown'}"
-
-                    mb_script_counts[sig] += 1
-                    need_expand = (
-                        len(mb_samples) < max_total_mb_samples
-                        and mb_samples_per_sig[sig] < max_samples_per_sig
-                    )
-
-                    if need_expand:
-                        mb_info = inspect_monobehaviour(obj, cpath, obj_index, typetree_db, has_gen)
-                        mb_status_counts[mb_info["status"]] += 1
-                        mb_samples_per_sig[sig] += 1
-                        if mb_info["status"] == "NO_TYPETREE_RAW_ONLY":
-                            sig_missing_tt.add(sig)
-                            mb_missing_scripts[sig] += 1
-                        mb_samples.append(mb_info)
+                    if sig in sig_missing_tt or (not emb and not has_gen):
+                        mb_status_counts["NO_TYPETREE_RAW_ONLY"] += 1
+                        mb_missing_scripts[sig] += 1
                     else:
-                        emb, _ = has_embedded_typetree(obj)
-                        if sig in sig_missing_tt or (not emb and not has_gen):
-                            mb_status_counts["NO_TYPETREE_RAW_ONLY"] += 1
-                            mb_missing_scripts[sig] += 1
-                        else:
-                            mb_status_counts["HAS_TYPETREE_NOT_EXPANDED"] += 1
-                except Exception as exc:
-                    mb_errors.append(f"path_id={getattr(obj, 'path_id', None)}: {type(exc).__name__}: {exc}")
+                        mb_status_counts["HAS_TYPETREE_NOT_EXPANDED"] += 1
+            except Exception as exc:
+                mb_errors.append(f"path_id={getattr(obj, 'path_id', None)}: {type(exc).__name__}: {exc}")
 
-            result["monobehaviours"] = {
-                "total_count": len(mb_objs),
-                "scanned_count": min(len(mb_objs), mb_scan_limit),
-                "status_counts": dict(mb_status_counts),
-                "script_class_counts": dict(mb_script_counts.most_common(40)),
-                "missing_typetree_scripts": dict(mb_missing_scripts.most_common(40)),
-                "samples": mb_samples,
-                "errors": mb_errors[:10],
-            }
+        result["monobehaviours"] = {
+            "total_count": len(mb_objs),
+            "non_specialized_count": len(other_mb_objs),
+            "scanned_count": min(len(other_mb_objs), mb_scan_limit),
+            "status_counts": dict(mb_status_counts),
+            "script_class_counts": dict(mb_script_counts.most_common(40)),
+            "missing_typetree_scripts": dict(mb_missing_scripts.most_common(40)),
+            "samples": mb_samples,
+            "errors": mb_errors[:10],
+        }
 
-            # 3. TextAsset 探测
-            ta_objs = by_type.get("TextAsset", [])
-            ta_samples: List[Dict[str, Any]] = []
-            ta_all_names: List[str] = []
-            for idx, obj in enumerate(ta_objs):
-                af = getattr(obj, "assets_file", None)
-                cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
-                cpath = cpaths[0] if cpaths else None
-                pname = safe_peek_name(obj)
+        # 3. TextAsset 探测
+        ta_objs = by_type.get("TextAsset", [])
+        ta_samples: List[Dict[str, Any]] = []
+        ta_all_names: List[str] = []
+        for idx, obj in enumerate(ta_objs):
+            af = getattr(obj, "assets_file", None)
+            cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
+            cpath = cpaths[0] if cpaths else None
+            if idx < 40:
+                pname = safe_peek_name(obj) or (Path(cpath).name if cpath else None)
                 if pname:
                     ta_all_names.append(pname)
-                if idx < MAX_SAMPLES_PER_TYPE:
-                    try:
-                        ta_samples.append(inspect_text_asset(obj, cpath))
-                    except Exception as exc:
-                        ta_samples.append(
-                            {
-                                "path_id": getattr(obj, "path_id", None),
-                                "m_Name": pname or "",
-                                "error": f"{type(exc).__name__}: {exc}",
-                            }
+            if idx < MAX_SAMPLES_PER_TYPE:
+                try:
+                    ta_samples.append(inspect_text_asset(obj, cpath))
+                except Exception as exc:
+                    ta_samples.append(
+                        {
+                            "path_id": getattr(obj, "path_id", None),
+                            "m_Name": (Path(cpath).name if cpath else ""),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+        result["text_assets"] = {
+            "total_count": len(ta_objs),
+            "sample_names": ta_all_names[:30],
+            "samples": ta_samples,
+        }
+
+        # 4. Texture2D 探测（常规前 N 个 + 优先包含疑似小地图贴图）
+        tex_objs = by_type.get("Texture2D", [])
+        tex_samples: List[Dict[str, Any]] = []
+        tex_minimap_hits: List[Dict[str, Any]] = []
+        for idx, obj in enumerate(tex_objs):
+            af = getattr(obj, "assets_file", None)
+            cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
+            cpath = cpaths[0] if cpaths else None
+            hint_str = cpath or (safe_peek_name(obj) if (idx < 200 or eager_peek) else "") or ""
+            is_mm = any(h in hint_str.lower() for h in MINIMAP_HINTS)
+            if idx < MAX_SAMPLES_PER_TYPE or (is_mm and len(tex_minimap_hits) < 10):
+                try:
+                    t_info = inspect_texture2d(obj, cpath)
+                    if idx < MAX_SAMPLES_PER_TYPE:
+                        tex_samples.append(t_info)
+                    if t_info["is_minimap_candidate"] and len(tex_minimap_hits) < 10:
+                        tex_minimap_hits.append(t_info)
+                except Exception as exc:
+                    if idx < MAX_SAMPLES_PER_TYPE:
+                        tex_samples.append(
+                            {"path_id": getattr(obj, "path_id", None), "error": f"{type(exc).__name__}: {exc}"}
                         )
-            result["text_assets"] = {
-                "total_count": len(ta_objs),
-                "sample_names": ta_all_names[:30],
-                "samples": ta_samples,
-            }
+        result["textures_2d"] = {
+            "total_count": len(tex_objs),
+            "samples": tex_samples,
+            "minimap_candidates": tex_minimap_hits,
+        }
 
-            # 4. Texture2D 探测（常规前 N 个 + 自动优先包含疑似小地图贴图）
-            tex_objs = by_type.get("Texture2D", [])
-            tex_samples: List[Dict[str, Any]] = []
-            tex_minimap_hits: List[Dict[str, Any]] = []
-            for idx, obj in enumerate(tex_objs):
-                af = getattr(obj, "assets_file", None)
-                cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
-                cpath = cpaths[0] if cpaths else None
-                pname = safe_peek_name(obj) or ""
-                is_mm = any(h in f"{pname} {cpath or ''}".lower() for h in MINIMAP_HINTS)
-                if idx < MAX_SAMPLES_PER_TYPE or (is_mm and len(tex_minimap_hits) < 10):
-                    try:
-                        t_info = inspect_texture2d(obj, cpath)
-                        if idx < MAX_SAMPLES_PER_TYPE:
-                            tex_samples.append(t_info)
-                        if t_info["is_minimap_candidate"] and len(tex_minimap_hits) < 10:
-                            tex_minimap_hits.append(t_info)
-                    except Exception as exc:
-                        if idx < MAX_SAMPLES_PER_TYPE:
-                            tex_samples.append(
-                                {"path_id": getattr(obj, "path_id", None), "error": f"{type(exc).__name__}: {exc}"}
-                            )
-            result["textures_2d"] = {
-                "total_count": len(tex_objs),
-                "samples": tex_samples,
-                "minimap_candidates": tex_minimap_hits,
-            }
+        # 5. Sprite 探测（常规前 N 个 + 疑似小地图 Sprite）
+        sp_objs = by_type.get("Sprite", [])
+        sp_samples: List[Dict[str, Any]] = []
+        sp_minimap_hits: List[Dict[str, Any]] = []
+        for idx, obj in enumerate(sp_objs):
+            af = getattr(obj, "assets_file", None)
+            cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
+            cpath = cpaths[0] if cpaths else None
+            hint_str = cpath or (safe_peek_name(obj) if (idx < 200 or eager_peek) else "") or ""
+            is_mm = any(h in hint_str.lower() for h in MINIMAP_HINTS)
+            if idx < MAX_SAMPLES_PER_TYPE or (is_mm and len(sp_minimap_hits) < 10):
+                try:
+                    s_info = inspect_sprite(obj, cpath, obj_index)
+                    if idx < MAX_SAMPLES_PER_TYPE:
+                        sp_samples.append(s_info)
+                    if s_info["is_minimap_candidate"] and len(sp_minimap_hits) < 10:
+                        sp_minimap_hits.append(s_info)
+                except Exception as exc:
+                    if idx < MAX_SAMPLES_PER_TYPE:
+                        sp_samples.append(
+                            {"path_id": getattr(obj, "path_id", None), "error": f"{type(exc).__name__}: {exc}"}
+                        )
+        result["sprites"] = {
+            "total_count": len(sp_objs),
+            "samples": sp_samples,
+            "minimap_candidates": sp_minimap_hits,
+        }
 
-            # 5. Sprite 探测（常规前 N 个 + 疑似小地图 Sprite）
-            sp_objs = by_type.get("Sprite", [])
-            sp_samples: List[Dict[str, Any]] = []
-            sp_minimap_hits: List[Dict[str, Any]] = []
-            for idx, obj in enumerate(sp_objs):
-                af = getattr(obj, "assets_file", None)
-                cpaths = container_map.get((id(af), getattr(obj, "path_id", 0))) if af is not None else None
-                cpath = cpaths[0] if cpaths else None
-                pname = safe_peek_name(obj) or ""
-                is_mm = any(h in f"{pname} {cpath or ''}".lower() for h in MINIMAP_HINTS)
-                if idx < MAX_SAMPLES_PER_TYPE or (is_mm and len(sp_minimap_hits) < 10):
-                    try:
-                        s_info = inspect_sprite(obj, cpath, obj_index)
-                        if idx < MAX_SAMPLES_PER_TYPE:
-                            sp_samples.append(s_info)
-                        if s_info["is_minimap_candidate"] and len(sp_minimap_hits) < 10:
-                            sp_minimap_hits.append(s_info)
-                    except Exception as exc:
-                        if idx < MAX_SAMPLES_PER_TYPE:
-                            sp_samples.append(
-                                {"path_id": getattr(obj, "path_id", None), "error": f"{type(exc).__name__}: {exc}"}
-                            )
-            result["sprites"] = {
-                "total_count": len(sp_objs),
-                "samples": sp_samples,
-                "minimap_candidates": sp_minimap_hits,
-            }
+        # 6. GameObject & 层级探测
+        go_objs = by_type.get("GameObject", [])
+        tf_objs = by_type.get("Transform", []) + by_type.get("RectTransform", [])
+        if go_objs:
+            result["game_objects"] = inspect_gameobject_hierarchy(
+                go_objs, tf_objs, obj_index, container_map, MAX_SAMPLES_PER_TYPE
+            )
+        else:
+            result["game_objects"] = {"total_count": 0, "samples": [], "root_hierarchy_preview": []}
 
-            # 6. GameObject & 层级探测
-            go_objs = by_type.get("GameObject", [])
-            tf_objs = by_type.get("Transform", []) + by_type.get("RectTransform", [])
-            if go_objs:
-                result["game_objects"] = inspect_gameobject_hierarchy(
-                    go_objs, tf_objs, obj_index, container_map, MAX_SAMPLES_PER_TYPE
-                )
-            else:
-                result["game_objects"] = {"total_count": 0, "samples": [], "root_hierarchy_preview": []}
-
-            # 7. 其他资源类型示例名
-            covered = {"MonoBehaviour", "TextAsset", "Texture2D", "Sprite", "GameObject", "MonoScript"}
-            other_samples: Dict[str, List[str]] = {}
-            for tname, objs in by_type.items():
-                if tname in covered:
-                    continue
-                names = [n for n in (safe_peek_name(o) for o in objs[:10]) if n]
-                if names:
-                    other_samples[tname] = names[:5]
-            if other_samples:
-                result["other_type_sample_names"] = other_samples
+        # 7. 其他资源类型示例名
+        covered = {"MonoBehaviour", "TextAsset", "Texture2D", "Sprite", "GameObject", "MonoScript"}
+        other_samples: Dict[str, List[str]] = {}
+        for tname, objs in by_type.items():
+            if tname in covered:
+                continue
+            names = [n for n in (safe_peek_name(o) for o in objs[:8]) if n]
+            if names:
+                other_samples[tname] = names[:5]
+        if other_samples:
+            result["other_type_sample_names"] = other_samples
 
     except Exception as exc:
         result["status"] = "ERROR"
@@ -1346,6 +1678,8 @@ def probe_single_bundle(
             result["header_diagnosis"] = diagnose_raw_file_header(file_path)
         except Exception as diag_exc:
             result["header_diagnosis_error"] = f"{type(diag_exc).__name__}: {diag_exc}"
+    finally:
+        bundle_io.close_bundle_env(env)
 
     return result
 
@@ -1414,7 +1748,11 @@ def print_bundle_summary(res: Dict[str, Any]) -> None:
     if "detected_single_byte_xor" in res:
         print(f"[INFO] 检测到单字节 XOR ({res['detected_single_byte_xor']})，内存试探解密后解析成功！")
 
-    print(f"Unity 版本: {res.get('unity_versions') or ['未知']} | 总对象数: {res['total_objects']} | Container 路径数: {res['container_count']}")
+    shield_tag = " | AddressableShield=是 (0x29EFACA4)" if res.get("is_shield_envelope") else ""
+    print(
+        f"Unity 版本: {res.get('unity_versions') or ['未知']} | 总对象数: {res['total_objects']} | "
+        f"Container 路径数: {res['container_count']}{shield_tag}"
+    )
     for sf in res.get("serialized_files", []):
         print(
             f"  SerializedFile: {sf['name']} | version={sf['unity_version']} | "
@@ -1428,11 +1766,65 @@ def print_bundle_summary(res: Dict[str, Any]) -> None:
     for tname, cnt in res["type_counts"].items():
         print(f"  {tname:<24s}: {cnt}")
 
+    # Container 路径后缀与目录前缀统计
+    if res.get("container_ext_counts"):
+        print(f"\n--- Container 后缀统计: {res['container_ext_counts']} ---")
+    if res.get("container_prefix3_counts"):
+        print("--- Container 目录前缀分布 (Top 20) ---")
+        for pref, cnt in list(res["container_prefix3_counts"].items())[:20]:
+            print(f"  {pref:<40s}: {cnt}")
+
     # Container 路径示例
     if res["container_samples"]:
         print(f"\n--- Container 路径示例 (前 {len(res['container_samples'])} / 共 {res['container_count']}) ---")
         for item in res["container_samples"]:
             print(f"  [{item['type']}] {item['path']}  (path_id={item['path_id']})")
+
+    # WZJS (.wzjson) 探测结果
+    wz = res.get("wzjs_assets") or {}
+    if wz.get("total_count", 0) > 0:
+        print(f"\n--- WZJS (.wzjson) 资源 (共 {wz['total_count']} 条) ---")
+        if wz.get("string_or_local_paths"):
+            print(f"  [字符串/本地化相关路径 (前 {min(20, len(wz['string_or_local_paths']))} / {len(wz['string_or_local_paths'])})]:")
+            for spath in wz["string_or_local_paths"][:20]:
+                print(f"    - {spath}")
+        for i, sample in enumerate(wz.get("samples", []), 1):
+            print(
+                f"  [WZJS #{i}] {sample['container_path']} | status={sample.get('status')} | "
+                f"ver={sample.get('wzjs_version')} | raw_size={sample.get('raw_size')}"
+            )
+            if sample.get("top_level_keys"):
+                print(f"      top_level_keys: {sample['top_level_keys']}")
+            if sample.get("error"):
+                print(f"      [ERROR] {sample['error']}")
+            elif "structure" in sample:
+                pretty = json.dumps(sample["structure"], ensure_ascii=False, indent=2)
+                for line in pretty.splitlines()[:60]:
+                    print(f"      {line}")
+                total_lines = len(pretty.splitlines())
+                if total_lines > 60:
+                    print(f"      ... (共 {total_lines} 行，完整内容见 {REPORT_OUTPUT_PATH})")
+
+    # SpriteSheet 探测结果
+    ss = res.get("spritesheets") or {}
+    if ss.get("total_count", 0) > 0:
+        print(f"\n--- SpriteSheet 资源 (共 {ss['total_count']} 个) ---")
+        if ss.get("sample_page_pngs"):
+            print(f"  配套贴图页示例: {ss['sample_page_pngs'][:6]}")
+        for i, sample in enumerate(ss.get("samples", []), 1):
+            if "error" in sample:
+                print(f"  [SHEET #{i}] {sample['container_path']} [ERROR] {sample['error']}")
+            else:
+                print(
+                    f"  [SHEET #{i}] {sample['container_path']} | entries={sample.get('entry_count')} | "
+                    f"minimap_or_map_hits={sample.get('minimap_or_map_hits_count', 0)}"
+                )
+                for k, v in list((sample.get("sample_entries") or {}).items())[:5]:
+                    print(f"      {k}: {v}")
+                if sample.get("minimap_or_map_hits_sample"):
+                    print("      [疑似小地图/地图子图命中]:")
+                    for k, v in list(sample["minimap_or_map_hits_sample"].items())[:6]:
+                        print(f"        {k}: {v}")
 
     # MonoScript
     if res.get("monoscripts"):
