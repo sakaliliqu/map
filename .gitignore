@@ -3,5 +3,6 @@ __pycache__/
 .venv/
 venv/
 probe_report.json
+map_schema_report.json
 output/
 *.bundle
