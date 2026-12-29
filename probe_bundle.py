@@ -899,29 +899,87 @@ def inspect_gameobject_hierarchy(
 
 
 def diagnose_raw_file_header(file_path: Path) -> Dict[str, Any]:
-    """当 UnityPy.load 失败时读取文件头，辅助诊断加密/偏移/非 bundle 文件。"""
-    diag: Dict[str, Any] = {"file_size": file_path.stat().st_size}
+    """读取文件头/尾并诊断自定义偏移、XOR/加密或非标准 UnityFS 封装。"""
+    file_size = file_path.stat().st_size
+    diag: Dict[str, Any] = {"file_size": file_size}
     with file_path.open("rb") as f:
-        head = f.read(4096)
-    first32 = head[:32]
-    diag["head_32_hex"] = first32.hex()
-    diag["head_32_ascii"] = "".join(chr(b) if 32 <= b < 127 else "." for b in first32)
-    if head.startswith((b"UnityFS", b"UnityWeb", b"UnityRaw")):
+        head = f.read(65536)
+        if file_size > 32:
+            f.seek(max(0, file_size - 32))
+            tail = f.read(32)
+        else:
+            tail = head[-32:]
+
+    first64 = head[:64]
+    diag["head_64_hex"] = first64.hex()
+    diag["head_64_ascii"] = "".join(chr(b) if 32 <= b < 127 else "." for b in first64)
+    diag["tail_32_hex"] = tail.hex()
+
+    # 检查标准 Unity 签名（头部或前 64KB 内偏移处）
+    found_sig = None
+    found_offset = -1
+    for sig in (b"UnityFS", b"UnityWeb", b"UnityRaw"):
+        pos = head.find(sig)
+        if pos >= 0 and (found_offset < 0 or pos < found_offset):
+            found_sig = sig.decode("ascii")
+            found_offset = pos
+
+    if found_offset == 0:
+        diag["unity_signature"] = found_sig
+        diag["unityfs_offset"] = 0
         diag["hint"] = (
-            "文件头是标准 UnityFS/UnityWeb/UnityRaw，但解析失败："
-            "可能是 Unity CN 加密（需配置 UNITY_CN_KEY）、自定义压缩算法，或文件损坏。"
+            f"文件头是标准 {found_sig}，但 UnityPy 未解析出任何对象或报错："
+            "可能是 Unity CN 加密（需配置 UNITY_CN_KEY）、自定义块压缩算法、修改了 bundle 版本头，或文件为空/损坏。"
+        )
+        return diag
+
+    if found_offset > 0:
+        diag["unity_signature"] = found_sig
+        diag["unityfs_offset"] = found_offset
+        prefix = head[:found_offset]
+        diag["prefix_hex"] = prefix[:64].hex()
+        diag["prefix_ascii"] = "".join(chr(b) if 32 <= b < 127 else "." for b in prefix[:64])
+        diag["hint"] = (
+            f"在偏移 {found_offset} 字节处发现了 '{found_sig}' 签名！说明该文件前部被加了 {found_offset} 字节自定义头。"
+        )
+        return diag
+
+    # 未找到明文 UnityFS：补充 XOR 特征与常见格式魔数诊断
+    if len(head) >= 8:
+        target_sig = b"UnityFS\x00"
+        xor8 = bytes(a ^ b for a, b in zip(head[:8], target_sig))
+        diag["xor_vs_unityfs_hex"] = xor8.hex()
+        diag["xor_vs_unityfs_ascii"] = "".join(chr(b) if 32 <= b < 127 else "." for b in xor8)
+        if len(set(xor8)) == 1:
+            diag["suspected_single_byte_xor"] = xor8[0]
+
+    magic_hint = None
+    if head.startswith(b"\x1f\x8b"):
+        magic_hint = "gzip 压缩流 (1f 8b)"
+    elif len(head) >= 2 and head[:2] in (b"\x78\x01", b"\x78\x9c", b"\x78\xda"):
+        magic_hint = "zlib 压缩流 (78 xx)"
+    elif head.startswith(b"PK\x03\x04"):
+        magic_hint = "ZIP 压缩包 (PK..)"
+    elif head.startswith(b"\x28\xb5\x2f\xfd"):
+        magic_hint = "Zstandard 压缩流"
+    elif head.startswith(b"\x89PNG\r\n\x1a\n"):
+        magic_hint = "PNG 图片文件"
+    elif head.lstrip().startswith((b"{", b"[")):
+        magic_hint = "明文 JSON 文本"
+
+    if magic_hint:
+        diag["detected_magic"] = magic_hint
+        diag["hint"] = f"文件头不是 UnityFS，检测到 {magic_hint}。"
+    elif "suspected_single_byte_xor" in diag:
+        k = diag["suspected_single_byte_xor"]
+        diag["hint"] = (
+            f"前 8 字节与 'UnityFS\\0' 异或得到固定单字节 0x{k:02x}，疑似单字节 XOR 加密！"
         )
     else:
-        offset = head.find(b"UnityFS")
-        if offset > 0:
-            diag["unityfs_offset"] = offset
-            diag["hint"] = (
-                f"在偏移 {offset} 字节处发现了 'UnityFS' 签名！说明该文件前部有自定义封装头/偏移。"
-            )
-        else:
-            diag["hint"] = (
-                "前 4KB 未找到 'UnityFS' 签名：该文件可能经过整体加密/XOR 混淆，或不是 Unity AssetBundle。"
-            )
+        diag["hint"] = (
+            "前 64KB 未找到 'UnityFS' 签名：该 .bundle 很可能经过自定义加密/XOR/AES 混淆（例如自定义 AssetBundle 流解密），"
+            "请结合 head_64_hex 与 xor_vs_unityfs_ascii 进一步分析。"
+        )
     return diag
 
 
@@ -958,9 +1016,10 @@ def probe_single_bundle(
     typetree_db: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """探测单个 .bundle 文件并返回结构化结果。"""
+    file_size = file_path.stat().st_size
     result: Dict[str, Any] = {
         "file": str(file_path),
-        "file_size": file_path.stat().st_size,
+        "file_size": file_size,
         "status": "OK",
     }
 
@@ -968,6 +1027,49 @@ def probe_single_bundle(
         with file_path.open("rb") as f:
             env = UnityPy.load(f)
             all_objects = list(env.objects)
+            env_files_summary = {
+                str(k): type(v).__name__ for k, v in (getattr(env, "files", None) or {}).items()
+            }
+
+            # 如果标准加载结果为空（0 对象），UnityPy 往往是把未识别/带偏移/加密文件静默当成了 ResourceFile
+            if not all_objects:
+                diag = diagnose_raw_file_header(file_path)
+                result["header_diagnosis"] = diag
+                result["env_files"] = env_files_summary
+
+                # 尝试 1：若在文件头偏移处发现明文 UnityFS 签名，自动跳过前缀做探测
+                offset = diag.get("unityfs_offset")
+                if isinstance(offset, int) and offset > 0:
+                    try:
+                        sliced = file_path.read_bytes()[offset:]
+                        env2 = UnityPy.load(BytesIO(sliced))
+                        objs2 = list(env2.objects)
+                        if objs2:
+                            env = env2
+                            all_objects = objs2
+                            result["detected_header_offset"] = offset
+                    except Exception as exc:
+                        result["offset_retry_error"] = f"{type(exc).__name__}: {exc}"
+
+                # 尝试 2：若前 8 字节命中固定单字节 XOR，内存试探解密（仅针对 <= 64MB 文件）
+                xor_key = diag.get("suspected_single_byte_xor")
+                if not all_objects and isinstance(xor_key, int) and file_size <= 64 * 1024 * 1024:
+                    try:
+                        raw_all = file_path.read_bytes()
+                        xored = bytes(b ^ xor_key for b in raw_all)
+                        env2 = UnityPy.load(BytesIO(xored))
+                        objs2 = list(env2.objects)
+                        if objs2:
+                            env = env2
+                            all_objects = objs2
+                            result["detected_single_byte_xor"] = f"0x{xor_key:02x}"
+                    except Exception as exc:
+                        result["xor_retry_error"] = f"{type(exc).__name__}: {exc}"
+
+                if not all_objects:
+                    result["status"] = "EMPTY_OR_UNRECOGNIZED"
+                    result["total_objects"] = 0
+                    return result
 
             # 收集内部 SerializedFile 元信息（Unity 版本、外部依赖、enable_type_tree）
             sf_map: Dict[int, Any] = {}
@@ -1284,13 +1386,33 @@ def print_bundle_summary(res: Dict[str, Any]) -> None:
     print(f"[FILE] {res['file']}  ({res['file_size']:,} bytes)")
 
     if res["status"] != "OK":
-        print(f"[ERROR] 加载/解析失败: {res.get('error')}")
+        if res["status"] == "EMPTY_OR_UNRECOGNIZED":
+            print("[WARN] UnityPy 未从该文件解析出任何对象 (0 objects)，已自动检查原始文件头：")
+        else:
+            print(f"[ERROR] 加载/解析失败: {res.get('error')}")
+        if res.get("env_files"):
+            print(f"  - env.files   : {res['env_files']}")
         diag = res.get("header_diagnosis")
         if diag:
-            print(f"  - 文件头 Hex  : {diag.get('head_32_hex')}")
-            print(f"  - 文件头 ASCII: {diag.get('head_32_ascii')}")
+            print(f"  - 文件头 Hex  : {diag.get('head_64_hex')}")
+            print(f"  - 文件头 ASCII: {diag.get('head_64_ascii')}")
+            if diag.get("xor_vs_unityfs_hex"):
+                print(
+                    f"  - ^UnityFS\\0 : hex={diag['xor_vs_unityfs_hex']}  ascii={diag.get('xor_vs_unityfs_ascii')!r}"
+                )
+            if diag.get("tail_32_hex"):
+                print(f"  - 文件尾 Hex  : {diag['tail_32_hex']}")
             print(f"  - 诊断提示    : {diag.get('hint')}")
+        if res.get("offset_retry_error"):
+            print(f"  - 偏移重试错误: {res['offset_retry_error']}")
+        if res.get("xor_retry_error"):
+            print(f"  - XOR重试错误 : {res['xor_retry_error']}")
         return
+
+    if "detected_header_offset" in res:
+        print(f"[INFO] 检测到自定义文件头偏移 {res['detected_header_offset']} 字节，跳过前缀后解析成功！")
+    if "detected_single_byte_xor" in res:
+        print(f"[INFO] 检测到单字节 XOR ({res['detected_single_byte_xor']})，内存试探解密后解析成功！")
 
     print(f"Unity 版本: {res.get('unity_versions') or ['未知']} | 总对象数: {res['total_objects']} | Container 路径数: {res['container_count']}")
     for sf in res.get("serialized_files", []):
@@ -1504,6 +1626,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unity .bundle 地图结构探测脚本（第一步）")
     parser.add_argument("--path", default=TARGET_PATH, help="目标 .bundle 文件或目录路径")
     parser.add_argument("--ext", default=None, help="逗号分隔的后缀过滤，如 .bundle,.ab；传 ALL 扫描所有文件")
+    parser.add_argument("--filter", default=None, help="按文件名关键字过滤（不区分大小写，如 json 或 map）")
     parser.add_argument("--no-recursive", action="store_true", help="目录模式下不递归子目录")
     parser.add_argument("--max-files", type=int, default=MAX_FILES, help="最多深度探测的文件数，0 表示不限制")
     parser.add_argument("--max-samples", type=int, default=MAX_SAMPLES_PER_TYPE, help="每种类型打印的示例条数")
@@ -1581,19 +1704,37 @@ def main() -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
+    if args.filter:
+        kw = args.filter.lower()
+        files = [p for p in files if kw in p.name.lower()]
+
     if not files:
-        print(f"[WARN] 在 {target_path} 下未找到匹配后缀 {extensions} 的文件！")
+        print(f"[WARN] 在 {target_path} 下未找到匹配后缀 {extensions}（filter={args.filter!r}）的文件！")
         if seen_exts:
             print(f"[HINT] 该目录下实际存在的后缀统计: {dict(seen_exts.most_common(15))}")
             print("       可通过 --ext ALL 扫描全部文件，或修改顶部 TARGET_EXTENSIONS。")
         return 1
 
     total_found = len(files)
+    discovered_files = [
+        {
+            "name": p.name,
+            "rel_path": str(p.relative_to(target_path)) if target_path.is_dir() else p.name,
+            "size": p.stat().st_size,
+        }
+        for p in files
+    ]
+    print(f"[INFO] 共发现 {total_found} 个目标文件：")
+    for item in discovered_files[:100]:
+        print(f"  - {item['rel_path']}  ({item['size']:,} bytes)")
+    if total_found > 100:
+        print(f"  ... (其余 {total_found - 100} 个见 {REPORT_OUTPUT_PATH})")
+
     if max_files is not None and total_found > max_files:
-        print(f"[INFO] 共发现 {total_found} 个目标文件，本次先探测前 {max_files} 个（传 --max-files 0 或设 MAX_FILES=None 扫全部）。")
+        print(f"[INFO] 本次深度探测前 {max_files} 个（传 --max-files 0 扫全部，或 --filter 关键字指定文件）。")
         files = files[:max_files]
     else:
-        print(f"[INFO] 共发现 {total_found} 个目标文件，开始逐一探测...")
+        print("[INFO] 开始逐一探测...")
 
     results: List[Dict[str, Any]] = []
     for file_path in files:
@@ -1610,6 +1751,7 @@ def main() -> int:
             "unitypy_version": getattr(UnityPy, "__version__", "unknown"),
             "target_path": str(target_path),
             "total_files_found": total_found,
+            "discovered_files": discovered_files,
             "files_probed": len(results),
             "results": results,
         }
