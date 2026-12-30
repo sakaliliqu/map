@@ -17,6 +17,7 @@ import bisect
 import hashlib
 import os
 import struct
+import sys
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -685,8 +686,8 @@ class LazyUnityFSStream:
             if self._fp is not None:
                 try:
                     self._fp.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[WARN] 关闭底层 bundle 句柄失败: {type(exc).__name__}: {exc}", file=sys.stderr)
                 self._fp = None
 
     def close(self) -> None:
@@ -702,8 +703,8 @@ def close_bundle_env(env: Any) -> None:
         for stream in streams:
             try:
                 stream.close_permanent()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[WARN] 关闭惰性流失败: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 def _fallback_unity_load(UnityPy: Any, bundle_path: Path, fp: ShieldBundleFile) -> Any:
