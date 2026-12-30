@@ -4,5 +4,6 @@ __pycache__/
 venv/
 probe_report.json
 map_schema_report.json
+gui_config.json
 output/
 *.bundle

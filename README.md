@@ -6,13 +6,25 @@
 
 | 文件 | 用途 |
 |---|---|
-| `extract_maps.py` | **正式全量地图提取脚本**：导出每张地图为独立 UTF-8 JSON，可选导出小地图 PNG 与总索引 `maps_index.json` |
+| `run_gui.bat` | **Windows 一键双击启动器**：自动检测 Python 与依赖并打开图形界面 |
+| `map_extractor_gui.py` | **图形界面版地图提取工具**：可视化选择 `.bundle` 目录/输出目录、搜索挑选地图、实时进度条与日志 |
+| `extract_maps.py` | **命令行版全量地图提取脚本**：导出每张地图为独立 UTF-8 JSON，可选导出小地图 PNG 与总索引 `maps_index.json` |
 | `bundle_io.py` | 共享底层模块：AddressableShield 流式解封装、惰性 UnityFS 读取器、`WZJS` v5/v6 解码器、`SpriteSheet` 解析器 |
 | `probe_map_schema.py` | 地图专项结构探测脚本（统计 Map WZJS 字段并集、String 表与小地图图集位置） |
 | `probe_bundle.py` | 通用 Unity `.bundle` 资源结构探测脚本 |
 | `requirements.txt` | Python 依赖清单 |
 
-## 安装依赖
+## 快速开始（图形界面，推荐）
+
+直接双击 **`run_gui.bat`** 即可（会自动查找 `py`/`python` 并补装缺失依赖），或在终端运行：
+
+```bat
+py map_extractor_gui.py
+```
+
+在界面中点击 **「选择目录...」** 选中你的 `.bundle` 目录（选游戏根目录或 `StreamingAssets\aa\w` 均可自动识别），按需勾选小地图 PNG / `link` 继承 / 中文名关联，点 **「开始导出」** 或 **「扫描并挑选地图...」** 即可。
+
+## 安装依赖（命令行模式）
 
 ```bat
 py -m pip install -r requirements.txt
